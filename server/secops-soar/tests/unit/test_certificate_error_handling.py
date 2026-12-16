@@ -19,7 +19,7 @@ SSL errors as a plain None result (see issue #191)."""
 import ssl
 from unittest import mock
 
-import aiohttp
+import httpx
 import pytest
 
 from secops_soar_mcp import bindings
@@ -27,15 +27,18 @@ from secops_soar_mcp.http_client import HttpClient, SoarApiError
 
 
 class _RaisingSession:
-    """Minimal aiohttp session stand-in whose .get() raises."""
+    """Minimal httpx AsyncClient stand-in whose .get()/.post() raises."""
 
     def __init__(self, exc: Exception):
         self._exc = exc
 
-    def get(self, *args, **kwargs):
+    async def get(self, *args, **kwargs):
         raise self._exc
 
-    async def close(self):
+    async def post(self, *args, **kwargs):
+        raise self._exc
+
+    async def aclose(self):
         pass
 
 
@@ -49,12 +52,36 @@ async def test_http_client_get_reraises_ssl_error():
 
 
 @pytest.mark.asyncio
+async def test_http_client_get_unwraps_ssl_connect_error():
+    client = HttpClient("https://example.com", "app-key")
+    ssl_err = ssl.SSLCertVerificationError("certificate verify failed")
+    wrapped = httpx.ConnectError("handshake failed")
+    wrapped.__cause__ = RuntimeError("inner transport")
+    wrapped.__cause__.__cause__ = ssl_err
+    client._session = _RaisingSession(wrapped)
+
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await client.get("/some/endpoint")
+
+
+@pytest.mark.asyncio
 async def test_http_client_get_reports_generic_connection_error():
     client = HttpClient("https://example.com", "app-key")
-    client._session = _RaisingSession(aiohttp.ClientConnectionError("refused"))
+    client._session = _RaisingSession(httpx.ConnectError("refused"))
 
-    with pytest.raises(SoarApiError, match="ClientConnectionError"):
+    with pytest.raises(SoarApiError, match="ConnectError"):
         await client.get("/some/endpoint")
+
+
+@pytest.mark.asyncio
+async def test_http_client_post_does_not_treat_ssl_read_error_as_cert_error():
+    client = HttpClient("https://example.com", "app-key")
+    read_err = httpx.ReadError("eof")
+    read_err.__cause__ = ssl.SSLEOFError("unexpected eof")
+    client._session = _RaisingSession(read_err)
+
+    with pytest.raises(SoarApiError, match="outcome is unknown"):
+        await client.post("/some/endpoint", req={"x": 1})
 
 
 @pytest.mark.asyncio
@@ -91,15 +118,13 @@ async def test_get_valid_scopes_still_blames_credentials_when_no_data():
 
 
 @pytest.mark.asyncio
-async def test_get_valid_scopes_reports_certificate_issue_on_client_ssl_error():
-    conn_key = aiohttp.client_reqrep.ConnectionKey("example.com", 443, True, True, None, None, None)
-    client_ssl_err = aiohttp.ClientSSLError(conn_key, OSError("handshake failed"))
+async def test_get_valid_scopes_reports_certificate_issue_on_wrapped_ssl_error():
+    client = HttpClient("https://example.com", "app-key")
+    wrapped = httpx.ConnectError("handshake failed")
+    wrapped.__cause__ = ssl.SSLError("handshake failed")
+    client._session = _RaisingSession(wrapped)
     with (
-        mock.patch.object(
-            bindings,
-            "http_client",
-            new=mock.AsyncMock(get=mock.AsyncMock(side_effect=client_ssl_err)),
-        ),
+        mock.patch.object(bindings, "http_client", client),
         pytest.raises(RuntimeError) as exc_info,
     ):
         await bindings._get_valid_scopes()

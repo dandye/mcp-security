@@ -16,7 +16,6 @@
 import os
 import ssl
 
-import aiohttp
 import dotenv
 from logger_utils import get_logger
 from secops_soar_mcp.http_client import HttpClient, SoarApiError
@@ -50,7 +49,7 @@ _CERTIFICATE_ERROR_MESSAGE = (
 async def _get_valid_scopes():
     try:
         valid_scopes_list = await http_client.get(consts.Endpoints.GET_SCOPES)
-    except (ssl.SSLError, aiohttp.ClientSSLError) as e:
+    except ssl.SSLError as e:
         raise RuntimeError(_CERTIFICATE_ERROR_MESSAGE) from e
     except SoarApiError as e:
         raise RuntimeError(f"{_CREDENTIALS_ERROR_MESSAGE} ({e})") from e

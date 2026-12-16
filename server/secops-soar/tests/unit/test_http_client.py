@@ -16,25 +16,32 @@
 
 from unittest import mock
 
+import httpx
 import pytest
 from secops_soar_mcp.http_client import HttpClient
 
 
 @pytest.mark.asyncio
-async def test_http_client_session_trusts_env():
-    """Ensure HttpClient initializes ClientSession with trust_env=True for proxies."""
+async def test_http_client_session_defaults():
+    """Ensure HttpClient initializes AsyncClient with trust_env and no redirects."""
     client = HttpClient("https://example.com", "app-key")
     session = client._get_session()
     try:
         assert session.trust_env is True
+        assert session.follow_redirects is False
+        assert session.timeout == httpx.Timeout(300.0)
     finally:
-        await session.close()
+        await client.close()
 
 
-def test_http_client_passes_trust_env_to_client_session():
-    """Ensure HttpClient explicitly passes trust_env=True to aiohttp.ClientSession."""
+def test_http_client_passes_expected_args_to_async_client():
+    """Ensure HttpClient passes trust_env, follow_redirects, and timeout to httpx."""
     client = HttpClient("https://example.com", "app-key")
-    with mock.patch("aiohttp.ClientSession") as mock_session_cls:
+    with mock.patch("httpx.AsyncClient") as mock_client_cls:
         session = client._get_session()
-        mock_session_cls.assert_called_once_with(trust_env=True)
-        assert session == mock_session_cls.return_value
+        mock_client_cls.assert_called_once_with(
+            trust_env=True,
+            follow_redirects=False,
+            timeout=httpx.Timeout(300.0),
+        )
+        assert session == mock_client_cls.return_value

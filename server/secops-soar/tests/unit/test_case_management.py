@@ -16,8 +16,7 @@
 import json
 import re
 from collections.abc import Awaitable, Callable
-from types import TracebackType
-from typing import Any, Self
+from typing import Any
 
 import pytest
 
@@ -45,35 +44,16 @@ class _FakeMCP:
         return decorator
 
 
-class _FakeContent:
-    def __init__(self, body: bytes) -> None:
-        self._body = body
-
-    async def read(self) -> bytes:
-        return self._body
-
-
 class _FakeResponse:
     def __init__(self, data: dict[str, Any] | None = None) -> None:
         self._data = {"ok": True} if data is None else data
-        self.content = _FakeContent(json.dumps(self._data).encode("utf-8"))
-        self.charset = None
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        return None
+        self.content = json.dumps(self._data).encode("utf-8")
+        self.charset_encoding = None
 
     def raise_for_status(self) -> None:
         return None
 
-    async def json(self) -> dict[str, Any]:
+    def json(self) -> dict[str, Any]:
         return self._data
 
 
@@ -81,19 +61,19 @@ class _RecordingSession:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
 
-    def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+    async def get(self, url: str, **kwargs: Any) -> _FakeResponse:
         self.requests.append(("GET", url, kwargs))
         return _FakeResponse()
 
-    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+    async def post(self, url: str, **kwargs: Any) -> _FakeResponse:
         self.requests.append(("POST", url, kwargs))
         return _FakeResponse()
 
-    def patch(self, url: str, **kwargs: Any) -> _FakeResponse:
+    async def patch(self, url: str, **kwargs: Any) -> _FakeResponse:
         self.requests.append(("PATCH", url, kwargs))
         return _FakeResponse()
 
-    async def close(self) -> None:
+    async def aclose(self) -> None:
         return None
 
 

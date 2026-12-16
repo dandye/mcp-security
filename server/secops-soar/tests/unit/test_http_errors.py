@@ -17,12 +17,15 @@ errors, never as a plain None that reads as an empty successful result."""
 import asyncio
 import json
 import socket
+import threading
+import urllib.parse
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import aiohttp
+import httpx
 import pytest
 import pytest_asyncio
-from aiohttp import web
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 
@@ -35,49 +38,96 @@ INSTANCES = "/api/1p/external/v1/integrations/CBDefense/integrationInstances"
 EXECUTE = "/api/external/v1/cases/ExecuteManualAction"
 
 
-def _app(routes: dict) -> web.Application:
-    """Each route maps to a fixed response or to a handler coroutine."""
-    app = web.Application()
-    for (method, path), response in routes.items():
-        if callable(response):
-            app.router.add_route(method, path, response)
-            continue
+@dataclass(frozen=True)
+class _Request:
+    method: str
+    path: str
+    query_string: str
+    headers: httpx.Headers
+    body: bytes
 
-        async def handler(
-            _request: web.Request, response: web.Response = response
-        ) -> web.Response:
-            return response
 
-        app.router.add_route(method, path, handler)
-    return app
+def _make_handler(routes: dict) -> type[BaseHTTPRequestHandler]:
+    """Each route maps (METHOD, path) to an httpx.Response or a handler callable."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _dispatch(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            target = routes.get((self.command, parsed.path)) or routes.get(
+                ("*", parsed.path)
+            )
+            if target is None:
+                response = httpx.Response(404)
+            elif callable(target):
+                response = target(
+                    _Request(
+                        method=self.command,
+                        path=parsed.path,
+                        query_string=parsed.query,
+                        headers=httpx.Headers(self.headers.items()),
+                        body=body,
+                    )
+                )
+            else:
+                response = target
+            self.send_response(response.status_code, response.reason_phrase)
+            raw_headers = [
+                (k.decode("latin-1"), v.decode("latin-1"))
+                for k, v in response.headers.raw
+                if k.lower() not in (b"content-length", b"connection")
+            ]
+            for key, value in raw_headers:
+                self.send_header(key, value)
+            if response.status_code not in (204, 304):
+                self.send_header("Content-Length", str(len(response.content)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if response.content and response.status_code not in (204, 304):
+                self.wfile.write(response.content)
+
+        do_GET = _dispatch
+        do_POST = _dispatch
+        do_PATCH = _dispatch
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return None
+
+    return Handler
 
 
 @pytest_asyncio.fixture
 async def serve() -> AsyncIterator:
     """Starts a local SOAR stand-in and returns an HttpClient pointed at it."""
-    runners: list[web.AppRunner] = []
+    servers: list[tuple[ThreadingHTTPServer, threading.Thread]] = []
     clients: list[HttpClient] = []
 
-    async def start(routes) -> HttpClient:
-        runner = web.AppRunner(_app(routes))
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        runners.append(runner)
-        port = site._server.sockets[0].getsockname()[1]
-        client = HttpClient(f"http://127.0.0.1:{port}", "test-app-key")
+    async def start(routes, app_key: str | None = "test-app-key") -> HttpClient:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(routes))
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        servers.append((server, thread))
+        port = server.server_address[1]
+        client = HttpClient(f"http://127.0.0.1:{port}", app_key)
         clients.append(client)
         return client
 
     yield start
     for client in clients:
         await client.close()
-    for runner in runners:
-        await runner.cleanup()
+    for server, thread in servers:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
-def _json(status: int, body: dict) -> web.Response:
-    return web.json_response(body, status=status)
+def _json(status: int, body: dict) -> httpx.Response:
+    return httpx.Response(status, json=body)
 
 
 @pytest.mark.asyncio
@@ -101,7 +151,7 @@ async def test_error_status_raises_with_status_and_detail(serve, method, status)
 
 @pytest.mark.asyncio
 async def test_long_error_body_is_truncated(serve):
-    client = await serve({("GET", CASES): web.Response(status=500, text="x" * 10_000)})
+    client = await serve({("GET", CASES): httpx.Response(500, text="x" * 10_000)})
 
     with pytest.raises(SoarApiError) as exc_info:
         await client.get(CASES)
@@ -143,7 +193,7 @@ async def test_connection_refused_raises():
 async def test_timeout_raises(serve, monkeypatch):
     client = await serve({("GET", CASES): _json(200, {})})
 
-    def timing_out_get(*_args, **_kwargs):
+    async def timing_out_get(*_args, **_kwargs):
         raise TimeoutError()
 
     monkeypatch.setattr(client._get_session(), "get", timing_out_get)
@@ -165,7 +215,7 @@ async def test_success_still_returns_json(serve, method):
 @pytest.mark.parametrize("method", ["get", "post", "patch"])
 @pytest.mark.parametrize("status", [200, 204])
 async def test_empty_success_body_returns_none(serve, method, status):
-    client = await serve({(method.upper(), CASES): web.Response(status=status)})
+    client = await serve({(method.upper(), CASES): httpx.Response(status)})
 
     assert await getattr(client, method)(CASES) is None
 
@@ -173,7 +223,11 @@ async def test_empty_success_body_returns_none(serve, method, status):
 @pytest.mark.asyncio
 async def test_non_json_success_body_is_not_an_error(serve):
     client = await serve(
-        {("GET", CASES): web.Response(status=200, text="ok", content_type="text/plain")}
+        {
+            ("GET", CASES): httpx.Response(
+                200, text="ok", headers={"Content-Type": "text/plain"}
+            )
+        }
     )
 
     assert await client.get(CASES) is None
@@ -315,11 +369,10 @@ async def test_success_body_uses_declared_charset(serve):
     body = '{"name": "café"}'.encode("latin-1")
     client = await serve(
         {
-            ("GET", CASES): web.Response(
-                status=200,
-                body=body,
-                content_type="application/json",
-                charset="latin-1",
+            ("GET", CASES): httpx.Response(
+                200,
+                content=body,
+                headers={"Content-Type": "application/json; charset=latin-1"},
             )
         }
     )
@@ -331,9 +384,9 @@ async def test_success_body_uses_declared_charset(serve):
 async def test_unknown_charset_is_not_an_error(serve):
     client = await serve(
         {
-            ("GET", CASES): web.Response(
-                status=200,
-                body=b"{}",
+            ("GET", CASES): httpx.Response(
+                200,
+                content=b"{}",
                 headers={"Content-Type": "application/json; charset=no-such-charset"},
             )
         }
@@ -343,19 +396,128 @@ async def test_unknown_charset_is_not_an_error(serve):
 
 
 @pytest.mark.asyncio
-async def test_redirect_loop_does_not_echo_query_string(serve):
-    async def loop(request: web.Request) -> web.Response:
-        raise web.HTTPFound(f"{INSTANCES}?{request.query_string}")
+async def test_redirect_is_not_followed_and_does_not_echo_query_string(serve):
+    hits = 0
 
-    client = await serve({("GET", INSTANCES): loop})
+    def redirect(request: _Request) -> httpx.Response:
+        nonlocal hits
+        hits += 1
+        location = f"http://127.0.0.1:1{INSTANCES}?{request.query_string}"
+        return httpx.Response(
+            302,
+            headers={"Location": location},
+            text=f"Redirecting to {location}",
+        )
+
+    client = await serve({("GET", INSTANCES): redirect})
 
     with pytest.raises(SoarApiError) as exc_info:
         await client.get(INSTANCES, params={"pageToken": "secret-token"})
 
     message = str(exc_info.value)
-    assert "TooManyRedirects" in message
+    assert hits == 1
+    assert "HTTP 302" in message
     assert "secret-token" not in message
+    assert "127.0.0.1:1" not in message
     assert client.base_url not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get", "post", "patch"])
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("app_key", ["test-app-key", "", None])
+async def test_cross_origin_redirect_never_sends_app_key(
+    serve, method, status, app_key
+):
+    received = []
+
+    def destination(request: _Request) -> httpx.Response:
+        received.append(request.headers.get("AppKey"))
+        return _json(200, {"ok": True})
+
+    other = await serve({("*", "/destination"): destination})
+    client = await serve(
+        {
+            (method.upper(), CASES): httpx.Response(
+                status, headers={"Location": f"{other.base_url}/destination"}
+            )
+        },
+        app_key=app_key,
+    )
+
+    with pytest.raises(SoarApiError, match=f"HTTP {status}"):
+        if method == "get":
+            await client.get(CASES)
+        else:
+            await getattr(client, method)(CASES, req={"comment": "ok"})
+
+    assert received == []
+
+
+@pytest.mark.asyncio
+async def test_inline_query_and_params_are_merged(serve):
+    seen_queries = []
+
+    def handler(request: _Request) -> httpx.Response:
+        seen_queries.append(urllib.parse.parse_qs(request.query_string))
+        return _json(200, {"ok": True})
+
+    client = await serve({("GET", INSTANCES): handler})
+
+    assert await client.get(
+        INSTANCES + "?$select=identifier", params={"pageToken": "tok"}
+    ) == {"ok": True}
+    assert seen_queries == [{"$select": ["identifier"], "pageToken": ["tok"]}]
+
+
+@pytest.mark.asyncio
+async def test_same_origin_redirect_is_not_followed(serve):
+    received = []
+
+    def destination(request: _Request) -> httpx.Response:
+        received.append(request.path)
+        return _json(200, {"ok": True})
+
+    client = await serve(
+        {
+            ("GET", CASES): httpx.Response(302, headers={"Location": "/destination"}),
+            ("GET", "/destination"): destination,
+        }
+    )
+
+    with pytest.raises(SoarApiError, match="HTTP 302"):
+        await client.get(CASES)
+
+    assert received == []
+
+
+@pytest.mark.asyncio
+async def test_app_key_header_is_sent_on_requests(serve):
+    seen_headers = []
+
+    def handler(request: _Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("AppKey"))
+        return _json(200, {"ok": True})
+
+    client = await serve({("GET", CASES): handler})
+
+    assert await client.get(CASES) == {"ok": True}
+    assert seen_headers == ["test-app-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url", ["not-a-url", "ftp://soar.example.com", "http://[::1"]
+)
+async def test_invalid_or_unsupported_base_url_has_no_unknown_outcome(bad_url):
+    client = HttpClient(bad_url, "test-app-key")
+    try:
+        with pytest.raises(SoarApiError) as exc_info:
+            await client.post(EXECUTE, req={})
+    finally:
+        await client.close()
+
+    assert "outcome is unknown" not in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -363,15 +525,15 @@ async def test_connection_timeout_does_not_echo_url(serve, monkeypatch):
     client = await serve({})
     url = f"{client.base_url}{CASES}?pageToken=secret-token"
 
-    def timing_out(*_args, **_kwargs):
-        raise aiohttp.ConnectionTimeoutError(f"Connection timeout to host {url}")
+    async def timing_out(*_args, **_kwargs):
+        raise httpx.ConnectTimeout(f"Connection timeout to host {url}")
 
     monkeypatch.setattr(client._get_session(), "post", timing_out)
     with pytest.raises(SoarApiError) as exc_info:
         await client.post(CASES, req={})
 
     message = str(exc_info.value)
-    assert "ConnectionTimeoutError" in message
+    assert "ConnectTimeout" in message
     assert "secret-token" not in message
     # The request never left, so nothing can have run on SOAR.
     assert "outcome is unknown" not in message
@@ -418,7 +580,7 @@ async def test_write_dropped_after_sending_has_unknown_outcome(dropping_server, 
         await client.close()
 
     message = str(exc_info.value)
-    assert "ServerDisconnectedError" in message
+    assert "RemoteProtocolError" in message
     assert "outcome is unknown" in message
     assert "check SOAR before retrying" in message
 
@@ -448,7 +610,7 @@ async def test_refused_write_has_no_unknown_outcome():
         await client.close()
 
     message = str(exc_info.value)
-    assert "ClientConnectorError" in message
+    assert "ConnectError" in message
     assert "outcome is unknown" not in message
 
 

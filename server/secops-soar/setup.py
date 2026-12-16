@@ -23,7 +23,7 @@ setup(
     packages=setuptools.find_packages(),
     python_requires=">=3.11",
     install_requires=[
-        "aiohttp>=3.11.15",
+        "httpx>=0.27.1,<1.0.0",
         "mcp[cli]>=1.4.1,<2.0",
     ],
     entry_points={
